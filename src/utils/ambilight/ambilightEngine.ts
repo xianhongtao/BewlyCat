@@ -11,6 +11,7 @@ import type {
   AmbilightEngineOptions,
   AmbilightRgb,
 } from './types'
+import { WebGLDiffusionField } from './webglDiffusionField'
 
 const SAMPLE_WIDTH = 256
 const SAMPLE_HEIGHT = 144
@@ -57,6 +58,12 @@ const BACKDROP_SAMPLE_INTERVAL = 800
 interface DiffusionLayout {
   key: string
   geometry: DiffusionFieldGeometry
+}
+
+interface DiffusionFieldSampler {
+  readonly hasSolution: boolean
+  prepareSample?: () => boolean
+  sample: (u: number, v: number) => { r: number; g: number; b: number; alpha: number }
 }
 
 // 本地布局：只包含视频尺寸/模式等不随滚动变化的信息。
@@ -124,6 +131,8 @@ export class AmbilightEngine {
   private backdropProbe: AmbilightBackdropProbe | null
   private backdropAlpha = new Float32Array(BACKDROP_SAMPLE_WIDTH * BACKDROP_SAMPLE_HEIGHT)
   private diffusionField: AmbilightDiffusionField | null = null
+  private webglDiffusionField: WebGLDiffusionField | null = null
+  private webglDiffusionUnavailable = false
   private diffusionLayout: DiffusionLayout | null = null
   private diffusionKey = ''
   private diffusionFallback = false
@@ -1638,6 +1647,8 @@ export class AmbilightEngine {
 
   private resetDiffusionField(): void {
     this.diffusionField = null
+    this.webglDiffusionField?.dispose()
+    this.webglDiffusionField = null
     this.diffusionLayout = null
     this.diffusionKey = ''
     this.diffusionNeedsReset = true
@@ -1783,12 +1794,86 @@ export class AmbilightEngine {
     return ctx.getImageData(0, 0, geometry.width, geometry.height)
   }
 
+  private drawWebGLDiffusionFrame(
+    layout: DiffusionLayout,
+    canvas: HTMLCanvasElement,
+    ctx: CanvasRenderingContext2D,
+    force: boolean,
+    blend: number,
+    isInitialPaint: boolean,
+  ): boolean {
+    const video = this.video
+    if (!video || !video.videoWidth || !video.videoHeight) return false
+
+    const innerWidth = layout.geometry.innerRight - layout.geometry.innerLeft
+    const innerHeight = layout.geometry.innerBottom - layout.geometry.innerTop
+    if (innerWidth <= 0 || innerHeight <= 0) return false
+
+    let field = this.webglDiffusionField
+    if (!field || this.diffusionKey !== layout.key || field.isContextLost) {
+      field?.dispose()
+      field = new WebGLDiffusionField(layout.geometry, () => {
+        this.webglDiffusionUnavailable = true
+        this.webglDiffusionField?.dispose()
+        this.webglDiffusionField = null
+        this.diffusionKey = ''
+        this.diffusionNeedsReset = true
+      })
+      if (!field.hasFixedPixels) {
+        field.dispose()
+        return false
+      }
+      this.webglDiffusionField = field
+      this.diffusionField = null
+      this.diffusionKey = layout.key
+      this.diffusionNeedsReset = true
+    }
+
+    const configuredIterations = this.getConfiguredIterations()
+    const iterations = isInitialPaint
+      ? Math.max(DIFFUSION_INITIAL_ITERATIONS, configuredIterations)
+      : configuredIterations
+    const crop = this.getVideoSourceRect(video, innerWidth, innerHeight)
+    field.render(
+      video,
+      crop,
+      this.getDiffusionDecayLength(layout.geometry),
+      blend,
+      force,
+      iterations,
+      this.options.diffusionFeather,
+      this.diffusionNeedsReset,
+    )
+    this.diffusionNeedsReset = false
+
+    if (canvas.width !== field.width) canvas.width = field.width
+    if (canvas.height !== field.height) canvas.height = field.height
+    ctx.clearRect(0, 0, field.width, field.height)
+    ctx.globalAlpha = 1
+    ctx.drawImage(field.canvas, 0, 0)
+    return true
+  }
+
   private drawDiffusionFrame(force: boolean, blend: number, isInitialPaint = false): boolean {
     const layout = this.diffusionLayout
     const canvas = this.canvas
     const ctx = this.ctx
     const mode = this.options.diffusion
     if (!layout || !canvas || !ctx || mode === 'gaussian') return false
+
+    if (!this.webglDiffusionUnavailable) {
+      try {
+        return this.drawWebGLDiffusionFrame(layout, canvas, ctx, force, blend, isInitialPaint)
+      } catch (error) {
+        // 跨域视频污染会同时影响 WebGL 与 CPU 读回，直接上抛以退回高斯路径
+        if (error instanceof DOMException && error.name === 'SecurityError') throw error
+        this.webglDiffusionUnavailable = true
+        this.webglDiffusionField?.dispose()
+        this.webglDiffusionField = null
+        this.diffusionKey = ''
+        this.diffusionNeedsReset = true
+      }
+    }
 
     const source = this.prepareDiffusionSource(layout.geometry)
     if (!source) return false
@@ -1873,8 +1958,9 @@ export class AmbilightEngine {
     const anchors = this.backdropProbe.getAnchors()
     let samples: AmbilightBackdropSample[] | null
     if (this.usesDiffusion()) {
-      const field = this.diffusionField
+      const field: DiffusionFieldSampler | null = this.webglDiffusionField ?? this.diffusionField
       if (!field?.hasSolution) return
+      if (field.prepareSample && !field.prepareSample()) return
       samples = this.sampleDiffusionBackdrop(field, canvasRect, anchors)
     } else {
       samples = this.sampleGaussianBackdrop(canvasRect, anchors)
@@ -1912,7 +1998,7 @@ export class AmbilightEngine {
   // 扩散场没有 CSS 模糊，显示的就是场本身：直接在文字位置插值取色，不经缩小读回。
   // 场的光晕铺满视口、贴近视频边缘处变化最剧烈，缩到 16×9 再取邻域会把视频区与远处透明区平均进来
   private sampleDiffusionBackdrop(
-    field: AmbilightDiffusionField,
+    field: DiffusionFieldSampler,
     canvasRect: DOMRect,
     anchors: readonly AmbilightBackdropAnchor[],
   ): AmbilightBackdropSample[] {
